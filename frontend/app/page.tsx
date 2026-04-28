@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect, useState, useMemo } from "react";
+import { useEffect, useState, useMemo, useRef } from "react";
 import { supabase } from "@/lib/supabase";
-import { Camera, ShieldCheck, ShieldAlert, History, Users, Database, Trash2, Power, PowerOff, Edit2, BarChart3 } from "lucide-react";
+import { Camera, ShieldCheck, ShieldAlert, History, Users, Database, Trash2, Power, PowerOff, Edit2, BarChart3, Bell, BellOff } from "lucide-react";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, AreaChart, Area } from 'recharts';
 
 type AccessLog = {
@@ -44,32 +44,57 @@ export default function Dashboard() {
   // Management State
   const [vehicles, setVehicles] = useState<any[]>([]);
   const [loadingVehicles, setLoadingVehicles] = useState(false);
-
   const [latestLogId, setLatestLogId] = useState<string | null>(null);
+  
+  // Audio State
+  const [audioEnabled, setAudioEnabled] = useState(false);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+
+  const initAudio = () => {
+    try {
+      const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
+      ctx.resume(); // Unlock audio context via user gesture
+      audioCtxRef.current = ctx;
+      setAudioEnabled(true);
+      
+      // Play a tiny confirmation beep
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.frequency.setValueAtTime(1000, ctx.currentTime);
+      gain.gain.setValueAtTime(0.1, ctx.currentTime);
+      osc.start(ctx.currentTime);
+      osc.stop(ctx.currentTime + 0.1);
+    } catch (e) {
+      console.error("Audio init error:", e);
+    }
+  };
 
   const playAlert = (status: string) => {
+    if (!audioEnabled || !audioCtxRef.current) return;
     try {
-      const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
-      const oscillator = audioCtx.createOscillator();
-      const gainNode = audioCtx.createGain();
+      const ctx = audioCtxRef.current;
+      const oscillator = ctx.createOscillator();
+      const gainNode = ctx.createGain();
       
       oscillator.connect(gainNode);
-      gainNode.connect(audioCtx.destination);
+      gainNode.connect(ctx.destination);
       
       if (status === "GRANTED") {
         oscillator.type = "sine";
-        oscillator.frequency.setValueAtTime(880, audioCtx.currentTime); // High pitch Ding
-        oscillator.frequency.exponentialRampToValueAtTime(1760, audioCtx.currentTime + 0.1);
-        gainNode.gain.setValueAtTime(0.5, audioCtx.currentTime);
-        gainNode.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.5);
+        oscillator.frequency.setValueAtTime(880, ctx.currentTime); // High pitch Ding
+        oscillator.frequency.exponentialRampToValueAtTime(1760, ctx.currentTime + 0.1);
+        gainNode.gain.setValueAtTime(0.5, ctx.currentTime);
+        gainNode.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.5);
       } else {
         oscillator.type = "sawtooth";
-        oscillator.frequency.setValueAtTime(150, audioCtx.currentTime); // Low harsh Buzzer
-        gainNode.gain.setValueAtTime(0.5, audioCtx.currentTime);
-        gainNode.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.6);
+        oscillator.frequency.setValueAtTime(150, ctx.currentTime); // Low harsh Buzzer
+        gainNode.gain.setValueAtTime(0.5, ctx.currentTime);
+        gainNode.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.6);
       }
-      oscillator.start(audioCtx.currentTime);
-      oscillator.stop(audioCtx.currentTime + 0.6);
+      oscillator.start(ctx.currentTime);
+      oscillator.stop(ctx.currentTime + 0.6);
     } catch (e) {
       console.error("Audio API error:", e);
     }
@@ -77,22 +102,9 @@ export default function Dashboard() {
 
   useEffect(() => {
     fetchLogs(); // Fetch initial historical data
-    
-    // Supabase Realtime (WebSockets) - Replaces 2s polling
-    const channel = supabase
-      .channel('public:access_logs')
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'access_logs' }, (payload) => {
-        const newLog = payload.new as AccessLog;
-        setLogs((prev) => [newLog, ...prev].slice(0, 50)); // Keep up to 50 logs in memory for Analytics
-        triggerLiveValidation(newLog);
-        playAlert(newLog.status);
-      })
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  }, []);
+    const interval = setInterval(fetchLogs, 2000);
+    return () => clearInterval(interval);
+  }, [latestLogId]);
 
   useEffect(() => {
     if (activeTab === 'MANAGEMENT') {
@@ -132,6 +144,21 @@ export default function Dashboard() {
       
     if (data && data.length > 0) {
       setLogs(data);
+      const newLatest = data[0];
+      
+      if (latestLogId !== null && newLatest.id !== latestLogId) {
+        triggerLiveValidation(newLatest);
+        playAlert(newLatest.status);
+      } 
+      // Or if it's the very first load, only show it if the log is extremely recent (under 15 seconds old)
+      else if (latestLogId === null) {
+        const logTime = new Date(newLatest.access_time).getTime();
+        if (Date.now() - logTime < 15000) {
+          triggerLiveValidation(newLatest);
+        }
+      }
+      
+      setLatestLogId(newLatest.id);
     }
     setLoading(false);
   };
@@ -212,7 +239,15 @@ export default function Dashboard() {
       <header style={{ marginBottom: "3rem", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         <div>
           <h1 className="heading-hero" style={{ fontSize: "clamp(2rem, 4vw, 3.5rem)" }}>SecurEntry.</h1>
-          <p className="subheading">Intelligent Access Management System</p>
+          <div style={{ display: "flex", alignItems: "center", gap: "1rem" }}>
+            <p className="subheading" style={{ margin: 0 }}>Intelligent Access Management System</p>
+            <button 
+              onClick={audioEnabled ? () => setAudioEnabled(false) : initAudio}
+              style={{ background: audioEnabled ? "rgba(16, 185, 129, 0.1)" : "rgba(255,255,255,0.05)", color: audioEnabled ? "#10b981" : "var(--text-secondary)", border: `1px solid ${audioEnabled ? "rgba(16, 185, 129, 0.3)" : "rgba(255,255,255,0.1)"}`, padding: "0.25rem 0.75rem", borderRadius: "99px", display: "flex", alignItems: "center", gap: "0.5rem", fontSize: "0.75rem", cursor: "pointer", transition: "all 0.2s" }}
+            >
+              {audioEnabled ? <><Bell size={14} /> Audio ON</> : <><BellOff size={14} /> Audio OFF</>}
+            </button>
+          </div>
         </div>
         
         {/* Modern Navbar */}
