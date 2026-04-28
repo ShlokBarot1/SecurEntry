@@ -1,8 +1,9 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, useMemo } from "react";
 import { supabase } from "@/lib/supabase";
-import { Camera, ShieldCheck, ShieldAlert, History, Users, Database, Trash2, Power, PowerOff, Edit2 } from "lucide-react";
+import { Camera, ShieldCheck, ShieldAlert, History, Users, Database, Trash2, Power, PowerOff, Edit2, BarChart3 } from "lucide-react";
+import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, AreaChart, Area } from 'recharts';
 
 type AccessLog = {
   id: string;
@@ -38,7 +39,7 @@ export default function Dashboard() {
   });
 
   // Navigation State
-  const [activeTab, setActiveTab] = useState<'MONITOR' | 'LOGS' | 'MANAGEMENT'>('MONITOR');
+  const [activeTab, setActiveTab] = useState<'MONITOR' | 'LOGS' | 'MANAGEMENT' | 'ANALYTICS'>('MONITOR');
 
   // Management State
   const [vehicles, setVehicles] = useState<any[]>([]);
@@ -46,11 +47,52 @@ export default function Dashboard() {
 
   const [latestLogId, setLatestLogId] = useState<string | null>(null);
 
+  const playAlert = (status: string) => {
+    try {
+      const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
+      const oscillator = audioCtx.createOscillator();
+      const gainNode = audioCtx.createGain();
+      
+      oscillator.connect(gainNode);
+      gainNode.connect(audioCtx.destination);
+      
+      if (status === "GRANTED") {
+        oscillator.type = "sine";
+        oscillator.frequency.setValueAtTime(880, audioCtx.currentTime); // High pitch Ding
+        oscillator.frequency.exponentialRampToValueAtTime(1760, audioCtx.currentTime + 0.1);
+        gainNode.gain.setValueAtTime(0.5, audioCtx.currentTime);
+        gainNode.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.5);
+      } else {
+        oscillator.type = "sawtooth";
+        oscillator.frequency.setValueAtTime(150, audioCtx.currentTime); // Low harsh Buzzer
+        gainNode.gain.setValueAtTime(0.5, audioCtx.currentTime);
+        gainNode.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.6);
+      }
+      oscillator.start(audioCtx.currentTime);
+      oscillator.stop(audioCtx.currentTime + 0.6);
+    } catch (e) {
+      console.error("Audio API error:", e);
+    }
+  };
+
   useEffect(() => {
-    fetchLogs();
-    const interval = setInterval(fetchLogs, 2000);
-    return () => clearInterval(interval);
-  }, [latestLogId]);
+    fetchLogs(); // Fetch initial historical data
+    
+    // Supabase Realtime (WebSockets) - Replaces 2s polling
+    const channel = supabase
+      .channel('public:access_logs')
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'access_logs' }, (payload) => {
+        const newLog = payload.new as AccessLog;
+        setLogs((prev) => [newLog, ...prev].slice(0, 50)); // Keep up to 50 logs in memory for Analytics
+        triggerLiveValidation(newLog);
+        playAlert(newLog.status);
+      })
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, []);
 
   useEffect(() => {
     if (activeTab === 'MANAGEMENT') {
@@ -86,25 +128,10 @@ export default function Dashboard() {
       .from("access_logs")
       .select("*")
       .order("access_time", { ascending: false })
-      .limit(10);
+      .limit(50); // Increased limit for analytics
       
     if (data && data.length > 0) {
       setLogs(data);
-      const newLatest = data[0];
-      
-      // If we already had logs loaded and the newest log is different from the previous newest log
-      if (latestLogId !== null && newLatest.id !== latestLogId) {
-        triggerLiveValidation(newLatest);
-      } 
-      // Or if it's the very first load, only show it if the log is extremely recent (under 15 seconds old)
-      else if (latestLogId === null) {
-        const logTime = new Date(newLatest.access_time).getTime();
-        if (Date.now() - logTime < 15000) {
-          triggerLiveValidation(newLatest);
-        }
-      }
-      
-      setLatestLogId(newLatest.id);
     }
     setLoading(false);
   };
@@ -155,6 +182,31 @@ export default function Dashboard() {
     transition: "all 0.2s ease"
   });
 
+  // Calculate Analytics Data
+  const analyticsData = useMemo(() => {
+    if (logs.length === 0) return { hourly: [], stats: { total: 0, granted: 0, denied: 0 } };
+    
+    let granted = 0;
+    let denied = 0;
+    const hourCounts: Record<string, number> = {};
+    
+    logs.forEach(log => {
+      if (log.status === "GRANTED") granted++;
+      if (log.status === "DENIED") denied++;
+      
+      const date = new Date(log.access_time);
+      const hourStr = `${date.getHours()}:00`;
+      hourCounts[hourStr] = (hourCounts[hourStr] || 0) + 1;
+    });
+
+    const hourly = Object.keys(hourCounts).map(hour => ({
+      time: hour,
+      vehicles: hourCounts[hour]
+    })).reverse();
+
+    return { hourly, stats: { total: logs.length, granted, denied } };
+  }, [logs]);
+
   return (
     <main className="container">
       <header style={{ marginBottom: "3rem", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -173,6 +225,9 @@ export default function Dashboard() {
            </button>
            <button onClick={() => setActiveTab('MANAGEMENT')} style={navButtonStyle(activeTab === 'MANAGEMENT')}>
              <Database size={16} /> Management
+           </button>
+           <button onClick={() => setActiveTab('ANALYTICS')} style={navButtonStyle(activeTab === 'ANALYTICS')}>
+             <BarChart3 size={16} /> Analytics
            </button>
         </div>
       </header>
@@ -407,6 +462,50 @@ export default function Dashboard() {
                 ))}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {/* --- TAB: ANALYTICS --- */}
+      {activeTab === 'ANALYTICS' && (
+        <div className="glass-card">
+          <h2 style={{ display: "flex", alignItems: "center", gap: "0.75rem", marginBottom: "2rem" }}>
+            <BarChart3 size={24} color="var(--accent-purple)" />
+            Security Analytics Dashboard
+          </h2>
+          
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "1.5rem", marginBottom: "3rem" }}>
+            <div style={{ background: "rgba(0,0,0,0.3)", padding: "1.5rem", borderRadius: "16px", border: "1px solid var(--glass-border)", textAlign: "center" }}>
+              <p style={{ color: "var(--text-secondary)", fontSize: "0.875rem", marginBottom: "0.5rem" }}>Total Scans (Recent)</p>
+              <p style={{ fontSize: "2.5rem", fontWeight: "bold" }}>{analyticsData.stats.total}</p>
+            </div>
+            <div style={{ background: "rgba(16, 185, 129, 0.1)", padding: "1.5rem", borderRadius: "16px", border: "1px solid rgba(16, 185, 129, 0.2)", textAlign: "center" }}>
+              <p style={{ color: "rgba(16, 185, 129, 0.8)", fontSize: "0.875rem", marginBottom: "0.5rem" }}>Authorized Entries</p>
+              <p style={{ fontSize: "2.5rem", fontWeight: "bold", color: "#10b981" }}>{analyticsData.stats.granted}</p>
+            </div>
+            <div style={{ background: "rgba(239, 68, 68, 0.1)", padding: "1.5rem", borderRadius: "16px", border: "1px solid rgba(239, 68, 68, 0.2)", textAlign: "center" }}>
+              <p style={{ color: "rgba(239, 68, 68, 0.8)", fontSize: "0.875rem", marginBottom: "0.5rem" }}>Denied Attempts</p>
+              <p style={{ fontSize: "2.5rem", fontWeight: "bold", color: "#ef4444" }}>{analyticsData.stats.denied}</p>
+            </div>
+          </div>
+          
+          <h3 style={{ marginBottom: "1.5rem", fontSize: "1.1rem" }}>Peak Traffic History</h3>
+          <div style={{ width: "100%", height: "300px" }}>
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart data={analyticsData.hourly}>
+                <defs>
+                  <linearGradient id="colorVehicles" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="5%" stopColor="var(--accent-purple)" stopOpacity={0.8}/>
+                    <stop offset="95%" stopColor="var(--accent-purple)" stopOpacity={0}/>
+                  </linearGradient>
+                </defs>
+                <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.1)" />
+                <XAxis dataKey="time" stroke="var(--text-secondary)" />
+                <YAxis stroke="var(--text-secondary)" />
+                <Tooltip contentStyle={{ background: "rgba(10,5,20,0.9)", border: "1px solid var(--glass-border)", borderRadius: "8px" }} />
+                <Area type="monotone" dataKey="vehicles" stroke="var(--accent-purple)" fillOpacity={1} fill="url(#colorVehicles)" />
+              </AreaChart>
+            </ResponsiveContainer>
           </div>
         </div>
       )}

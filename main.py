@@ -9,6 +9,24 @@ from paddleocr import TextRecognition
 from database import verify_vehicle, add_vehicle, log_access
 from flask import Flask, Response, jsonify, request
 from flask_cors import CORS
+import threading
+
+# Hardware Integration (Raspberry Pi Boom Barrier Relay)
+try:
+    from gpiozero import OutputDevice
+    boom_barrier = OutputDevice(17) # Physical Relay on GPIO 17
+    HAS_GPIO = True
+except ImportError:
+    HAS_GPIO = False
+
+def trigger_boom_barrier():
+    """Opens the physical gate, then closes it after 5 seconds."""
+    if HAS_GPIO:
+        print(">>> PHYSICAL BOOM BARRIER OPENING (GPIO 17 HIGH) <<<")
+        boom_barrier.on()
+        threading.Timer(5.0, boom_barrier.off).start()
+    else:
+        print(">>> [MOCK] PHYSICAL BOOM BARRIER OPENING <<<")
 
 app = Flask(__name__)
 CORS(app)
@@ -24,7 +42,11 @@ model = YOLO(MODEL_PATH)
 classNames = ["License"] # Update if your YOLO model has different class names
 
 print("Loading Text Recognition Model...")
-ocr = TextRecognition(model_name="en_PP-OCRv5_mobile_rec", device="cpu")
+# Attempt GPU Acceleration, fallback to CPU is automatic in some versions, but set to GPU for performance
+try:
+    ocr = TextRecognition(model_name="en_PP-OCRv5_mobile_rec", device="gpu")
+except Exception:
+    ocr = TextRecognition(model_name="en_PP-OCRv5_mobile_rec", device="cpu")
 
 # Set to 0 for live laptop webcam, or keep VIDEO_PATH for testing
 cap = cv2.VideoCapture(0) 
@@ -35,6 +57,11 @@ VERIFICATION_COOLDOWN = timedelta(seconds=10)
 
 # Track the most recent unknown plate for the "Add" functionality
 last_unknown_plate = None
+
+# Stability Queue (Anti-Flicker)
+stability_queue = {}
+STABILITY_THRESHOLD = 4  # Require plate to be read exactly the same 4 times
+
 
 def clean_ocr_text(text):
     """Clean up the OCR text to extract only alphanumeric characters."""
@@ -54,7 +81,13 @@ def do_ocr_on_crop(frame, x1, y1, x2, y2):
     if crop.size == 0:
         return "", 0.0
         
-    result = ocr.predict(crop)
+    # Night-Vision Preprocessing (CLAHE)
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8,8))
+    enhanced_crop = clahe.apply(gray)
+    enhanced_crop_bgr = cv2.cvtColor(enhanced_crop, cv2.COLOR_GRAY2BGR)
+        
+    result = ocr.predict(enhanced_crop_bgr)
     text = ""
     scores = []
     for r in result:
@@ -93,25 +126,33 @@ def generate_frames():
                 plate_text, confidence = do_ocr_on_crop(frame, x1, y1, x2, y2)
                 
                 if len(plate_text) >= 4:
-                    if plate_text not in recent_verifications or \
-                       (current_time - recent_verifications[plate_text]['time']) > VERIFICATION_COOLDOWN:
-                        
-                        is_verified = verify_vehicle(plate_text)
-                        
-                        if is_verified:
-                            status = "GRANTED"
-                            print(f"[{plate_text}] ACCESS GRANTED (Conf: {confidence}) - BOOM BARRIER OPENING")
-                        else:
-                            status = "DENIED"
-                            print(f"[{plate_text}] ACCESS DENIED (Conf: {confidence}) - BOOM BARRIER CLOSED")
-                            last_unknown_plate = plate_text
+                    # Increment stability counter
+                    stability_queue[plate_text] = stability_queue.get(plate_text, 0) + 1
+                    
+                    if stability_queue[plate_text] >= STABILITY_THRESHOLD:
+                        if plate_text not in recent_verifications or \
+                           (current_time - recent_verifications[plate_text]['time']) > VERIFICATION_COOLDOWN:
                             
-                        log_access(plate_text, status, confidence_score=confidence)
+                            is_verified = verify_vehicle(plate_text)
+                            
+                            if is_verified:
+                                status = "GRANTED"
+                                print(f"[{plate_text}] ACCESS GRANTED (Conf: {confidence})")
+                                trigger_boom_barrier() # Fire Hardware Relay
+                            else:
+                                status = "DENIED"
+                                print(f"[{plate_text}] ACCESS DENIED (Conf: {confidence}) - BOOM BARRIER REMAINS CLOSED")
+                                last_unknown_plate = plate_text
+                                
+                            log_access(plate_text, status, confidence_score=confidence)
+                            
+                            recent_verifications[plate_text] = {
+                                'time': current_time,
+                                'status': status
+                            }
                         
-                        recent_verifications[plate_text] = {
-                            'time': current_time,
-                            'status': status
-                        }
+                        # Reset queue after processing
+                        stability_queue[plate_text] = 0
                     
         ret, buffer = cv2.imencode('.jpg', frame)
         frame_bytes = buffer.tobytes()
