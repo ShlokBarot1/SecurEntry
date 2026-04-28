@@ -1,0 +1,7 @@
+ultralytics
+paddleocr
+paddlepaddle
+opencv-python
+numpy
+supabase
+python-dotenv
